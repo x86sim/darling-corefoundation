@@ -28,6 +28,7 @@ CF_EXPORT CFDataRef _CFPropertyListCreateXMLData(CFAllocatorRef allocator, CFPro
 
 @interface NSDictionary (Internal)
 + (id)newWithContentsOf:(id)source immutable:(BOOL)immutable;
++ (id)newWithContentsOf:(id)source immutable:(BOOL)immutable error:(NSError **)error;
 @end
 
 CF_PRIVATE
@@ -56,6 +57,29 @@ CF_PRIVATE
     unsigned int _szidx:6;
 }
 @end
+
+#if !__BLOCKS__
+// Sorting without Blocks: the comparison is a function and a context.
+static CFComparisonResult __NSCompareKeys(CFIndex i1, CFIndex i2, void *context)
+{
+    id *keys = (id *)context;
+    return (CFComparisonResult)[keys[i1] compare: keys[i2]];
+}
+
+typedef struct {
+    NSDictionary *dictionary;
+    id *keys;
+    SEL selector;
+} __NSValueSortContext;
+
+static CFComparisonResult __NSCompareValuesUsingSelector(CFIndex i1, CFIndex i2, void *context)
+{
+    __NSValueSortContext *c = (__NSValueSortContext *)context;
+    id val1 = [c->dictionary objectForKey:c->keys[i1]];
+    id val2 = [c->dictionary objectForKey:c->keys[i2]];
+    return (CFComparisonResult)[val1 performSelector:c->selector withObject:val2];
+}
+#endif /* !__BLOCKS__ */
 
 @implementation __NSDictionaryObjectEnumerator : __NSFastEnumerationEnumerator
 
@@ -252,19 +276,19 @@ static __NSPlaceholderDictionary *immutablePlaceholder = nil;
 
 + (id)immutablePlaceholder
 {
-    static dispatch_once_t once = 0L;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         immutablePlaceholder = [__NSPlaceholderDictionary allocWithZone:nil];
-    });
+    CF_ONCE_END(once);
     return immutablePlaceholder;
 }
 
 + (id)mutablePlaceholder
 {
-    static dispatch_once_t once = 0L;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         mutablePlaceholder = [__NSPlaceholderDictionary allocWithZone:nil];
-    });
+    CF_ONCE_END(once);
     return mutablePlaceholder;
 }
 
@@ -284,6 +308,17 @@ SINGLETON_RR()
 - (id)initWithContentsOfFile:(NSString *)path
 {
     return (id)[NSDictionary newWithContentsOf:path immutable:(self == immutablePlaceholder)];
+}
+
+- (id)initWithContentsOfURL:(NSURL *)url error:(NSError **)error
+{
+    if (url != nil && [url isNSString__])
+    {
+        @throw [NSException exceptionWithName:NSInvalidArgumentException reason:@"sent NSString to initWithContentsOfURL - please send a URL" userInfo:nil];
+        return nil;
+    }
+
+    return (id)[NSDictionary newWithContentsOf:url immutable:(self == immutablePlaceholder) error:error];
 }
 
 - (id)init
@@ -539,13 +574,7 @@ SINGLETON_RR()
 
 + (instancetype)dictionaryWithContentsOfURL:(NSURL *)url error:(NSError **)error
 {
-    // TODO: we should actually pass along any error we get to the user so they have more info
-    // this is just a quick and dirty implementation
-    NSDictionary* tmp = [self dictionaryWithContentsOfURL:url];
-    if (tmp == nil && error != NULL) {
-        *error = [NSError errorWithDomain:@"NSDictionaryErrorDomain" code:-1 userInfo:nil];
-    }
-    return tmp;
+    return [[[self alloc] initWithContentsOfURL:url error:error] autorelease];
 }
 
 - (id)initWithObjectsAndKeys:(id)firstObject, ...
@@ -779,11 +808,9 @@ SINGLETON_RR()
 
 - (id)initWithContentsOfURL:(NSURL *)url error:(NSError **)error
 {
-    NSDictionary* tmp = [self initWithContentsOfURL:url];
-    if (tmp == nil && error != NULL) {
-        *error = [NSError errorWithDomain:@"NSDictionaryErrorDomain" code:-1 userInfo:nil];
-    }
-    return tmp;
+    BOOL immutable = ![self isKindOfClass:[NSMutableDictionary class]];
+    [self release];
+    return [NSDictionary newWithContentsOf:url immutable:immutable error:error];
 }
 
 @end
@@ -905,9 +932,13 @@ static NSString *_getDescription(id obj, id locale, int level)
     if (checkKeyClass && [keys[0] respondsToSelector: @selector(compare:)]) // homogeneous, sortable NSDictionary's should be sorted
     {
         CFIndex *indexes = (CFIndex *)malloc(count * sizeof(CFIndex));
+#if __BLOCKS__
         CFSortIndexes(indexes, count, 0, ^(CFIndex i1, CFIndex i2) {
             return (CFComparisonResult)[keys[i1] compare: keys[i2]];
         });
+#else
+        _CFSortIndexesWithFunction(indexes, count, 0, __NSCompareKeys, keys);
+#endif
 
         for (int i = 0; i < count; i++)
         {
@@ -1052,11 +1083,28 @@ static NSString *_getDescription(id obj, id locale, int level)
 
 - (NSArray *)keysSortedByValueUsingSelector:(SEL)comparator
 {
+#if __BLOCKS__
     return [[self allKeys] sortedArrayUsingComparator:^NSComparisonResult(id obj1, id obj2) {
         id val1 = [self objectForKey:obj1];
         id val2 = [self objectForKey:obj2];
         return (NSComparisonResult)[val1 performSelector:comparator withObject:val2];
     }];
+#else
+    NSArray *keys = [self allKeys];
+    NSUInteger count = [keys count];
+    id *keyList = malloc(sizeof(id) * (count ? count : 1));
+    CFIndex *indexes = malloc(sizeof(CFIndex) * (count ? count : 1));
+    [keys getObjects:keyList range:NSMakeRange(0, count)];
+    __NSValueSortContext context = { self, keyList, comparator };
+    _CFSortIndexesWithFunction(indexes, count, NSSortStable, __NSCompareValuesUsingSelector, &context);
+    for (NSUInteger i = 0; i < count; i++) {
+        indexes[i] = (CFIndex)keyList[indexes[i]]; // re-use indexes allocation
+    }
+    free(keyList);
+    NSArray *result = [[NSArray alloc] initWithObjects:(id *)indexes count:count];
+    free(indexes);
+    return [result autorelease];
+#endif
 }
 
 - (void)getObjects:(id __unsafe_unretained [])objects andKeys:(id __unsafe_unretained [])keys count:(NSUInteger)count
@@ -1100,11 +1148,14 @@ static NSString *_getDescription(id obj, id locale, int level)
     return [self objectForKey:key];
 }
 
+#if __BLOCKS__
 - (void)enumerateKeysAndObjectsUsingBlock:(void (^)(id key, id obj, BOOL *stop))block
 {
     [self enumerateKeysAndObjectsWithOptions:0 usingBlock:block];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (void)enumerateKeysAndObjectsWithOptions:(NSEnumerationOptions)opts usingBlock:(void (^)(id key, id obj, BOOL *stop))block
 {
     NSArray *keys = nil;
@@ -1144,13 +1195,17 @@ static NSString *_getDescription(id obj, id locale, int level)
         }
     }
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSArray *)keysSortedByValueUsingComparator:(NSComparator)cmptr
 {
     return [self keysSortedByValueWithOptions:NSSortStable usingComparator:cmptr];
 
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSArray *)keysSortedByValueWithOptions:(NSSortOptions)opts usingComparator:(NSComparator)cmptr
 {
     return [[self allKeys] sortedArrayWithOptions:opts usingComparator:^NSComparisonResult(id obj1, id obj2) {
@@ -1159,12 +1214,16 @@ static NSString *_getDescription(id obj, id locale, int level)
         return cmptr(val1, val2);
     }];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSSet *)keysOfEntriesPassingTest:(BOOL (^)(id key, id obj, BOOL *stop))predicate
 {
     return [self keysOfEntriesWithOptions:0 passingTest:predicate];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSSet *)keysOfEntriesWithOptions:(NSEnumerationOptions)opts passingTest:(BOOL (^)(id key, id obj, BOOL *stop))predicate
 {
     NSArray *keys = nil;
@@ -1219,6 +1278,7 @@ static NSString *_getDescription(id obj, id locale, int level)
     [found release];
     return [set autorelease];
 }
+#endif /* __BLOCKS__ */
 
 @end
 

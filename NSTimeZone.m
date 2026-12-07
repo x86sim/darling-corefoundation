@@ -119,10 +119,10 @@ NSNotificationName const NSSystemTimeZoneDidChangeNotification = @"kCFTimeZoneSy
     // unlike +systemTimeZone, does not follow later changes. It must not read
     // TZ directly: the variable is normally unset.
     static NSTimeZone *localTZ = nil;
-    static dispatch_once_t once = 0L;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         localTZ = (NSTimeZone *)CFTimeZoneCopySystem();
-    });
+    CF_ONCE_END(once);
     return localTZ;
 }
 
@@ -231,20 +231,20 @@ static NSCache *tzCache = nil;
 
 + (id)immutablePlaceholder
 {
-    static dispatch_once_t once = 0L;
+    static __CFOnceToken once = 0L;
     static __NSPlaceholderTimeZone *placeholder = nil;
-    dispatch_once(&once, ^{
+    CF_ONCE_BEGIN(once)
         placeholder = [__NSPlaceholderTimeZone alloc];
-    });
+    CF_ONCE_END(once);
     return placeholder;
 }
 
 + (void)initialize
 {
-    static dispatch_once_t once = 0L;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         tzCache = [[NSCache alloc] init];
-    });
+    CF_ONCE_END(once);
 }
 
 - (NSDate *)nextDaylightSavingTimeTransitionAfterDate:(NSDate *)aDate
@@ -355,24 +355,13 @@ static void NSTimeZoneCacheAdd(NSString *name, NSTimeZone *tz)
 
 - (NSString *)abbreviationForDate:(NSDate *)aDate
 {
-    //This implementation is more correct than calling CFTimeZoneCopyAbbreviation from this point.
-    //TODO - account for daylight savings by using ICU
-    const void *keys[48];
-    const void *values[48];
-    CFDictionaryGetKeysAndValues((CFDictionaryRef)[NSTimeZone abbreviationDictionary], keys, values);
-    
-    for (int i = 0; i < 48; i++)
+    if (aDate == nil)
     {
-        if ([((NSString*)values[i]) isEqualToString:[self name]])
-        {
-            return keys[i];
-        }
+        return nil;
     }
-    
-    return nil;
 
-    //This date is not the date that is sourced for the timezone, but used for determining the current daylight savings status
-    //return [(NSString *)CFTimeZoneCopyAbbreviation((CFTimeZoneRef)self, [aDate timeIntervalSinceReferenceDate]) autorelease];
+    CFStringRef abbreviation = CFTimeZoneCopyAbbreviation((CFTimeZoneRef)self, [aDate timeIntervalSinceReferenceDate]);
+    return [(NSString *)abbreviation autorelease];
 }
 
 - (NSString *)description

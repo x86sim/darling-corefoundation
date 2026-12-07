@@ -241,7 +241,12 @@ static CFURLRef  _preferencesDirectoryForUserHost(CFStringRef  userName, CFStrin
 static Boolean __CFPreferencesWritesXML = false;
 
 // While set, the process keeps preference changes in memory only (see _CFPrefsSetReadOnly).
+#if defined(__clang__)
 static _Atomic(Boolean) __CFPreferencesReadOnly = false;
+#else
+// (GCC does not have _Atomic in Objective-C: a volatile byte is read and written in one access)
+static volatile Boolean __CFPreferencesReadOnly = false;
+#endif
 
 // QUIRK: while read-only, setting or removing a value still changes what this process reads back
 // and synchronizing still reports success, but nothing is written to disk, then or after
@@ -264,9 +269,9 @@ static CFLock_t domainCacheLock = CFLockInit;
 static CFMutableDictionaryRef  domainCache = NULL; // mutable
 static Boolean domainCacheExitHandlerInstalled = false;
 
-// Changes made with CFPreferencesSetAppValue() and friends are stored for the application even when it exits
-// before anything synchronizes them, as the preferences daemon does on macOS. Without a daemon the process
-// writes the changed domains itself when it exits normally.
+// A change is stored with the domain's file as soon as it is made (see the file-backed domain), as the
+// preferences daemon of macOS keeps it for the application. What could not be written then (the file or its
+// directory was not writable) is tried once more when the process exits normally.
 static void __CFPreferencesSynchronizeAtExit(void) {
     _CFSynchronizeDomainCache();
 }
@@ -332,6 +337,13 @@ void CFPreferencesSetValue(CFStringRef  key, CFTypeRef  value, CFStringRef  appN
 }
 
 
+// Changes made between the two calls are stored once, by the second.
+static void _CFPreferencesDomainDeferWrites(CFPreferencesDomainRef domain, Boolean defer) {
+    if (domain->_callBacks->deferWrites) {
+        domain->_callBacks->deferWrites(domain->_context, domain->_domain, defer);
+    }
+}
+
 void CFPreferencesSetMultiple(CFDictionaryRef keysToSet, CFArrayRef keysToRemove, CFStringRef appName, CFStringRef user, CFStringRef host) {
     CFPreferencesDomainRef domain;
     CFIndex idx, count;
@@ -351,6 +363,7 @@ void CFPreferencesSetMultiple(CFDictionaryRef keysToSet, CFArrayRef keysToRemove
 
     CFAllocatorRef alloc = CFGetAllocator(domain);
     
+    _CFPreferencesDomainDeferWrites(domain, true);
     if (keysToSet && (count = CFDictionaryGetCount(keysToSet))) {
         numOfKeysToSet = count;
         keys = (CFTypeRef *)CFAllocatorAllocate(alloc, 2*count*sizeof(CFTypeRef), 0);
@@ -368,7 +381,7 @@ void CFPreferencesSetMultiple(CFDictionaryRef keysToSet, CFArrayRef keysToRemove
             _CFPreferencesDomainSet(domain, removedKey, NULL);
         }
     }
-
+    _CFPreferencesDomainDeferWrites(domain, false);
 
     _CFApplicationPreferencesDomainHasChanged(domain);
     
@@ -724,8 +737,8 @@ CFArrayRef  _CFPreferencesCreateDomainList(CFStringRef  userName, CFStringRef  h
 //
 
 CFPreferencesDomainRef _CFPreferencesDomainCreate(CFTypeRef  context, const _CFPreferencesDomainCallBacks *callBacks) {
-    static dispatch_once_t initOnce;
-    dispatch_once(&initOnce, ^{ __kCFPreferencesDomainTypeID = _CFRuntimeRegisterClass(&__CFPreferencesDomainClass); });
+    static __CFOnceToken initOnce;
+    CF_ONCE_BEGIN(initOnce) __kCFPreferencesDomainTypeID = _CFRuntimeRegisterClass(&__CFPreferencesDomainClass); CF_ONCE_END(initOnce);
     CFAllocatorRef alloc = __CFPreferencesAllocator();
     CFPreferencesDomainRef newDomain;
     CFAssert(callBacks != NULL && callBacks->createDomain != NULL && callBacks->freeDomain != NULL && callBacks->fetchValue != NULL && callBacks->writeValue != NULL, __kCFLogAssertion, "Cannot create a domain with NULL callbacks");
@@ -766,6 +779,7 @@ void _CFPreferencesDomainSetDictionary(CFPreferencesDomainRef domain, CFDictiona
     CFDictionaryRef d = _CFPreferencesDomainDeepCopyDictionary(domain);
     CFIndex idx, count = d ? CFDictionaryGetCount(d) : 0;
 
+    _CFPreferencesDomainDeferWrites(domain, true);
     CFTypeRef *keys = (CFTypeRef *)CFAllocatorAllocate(alloc, count * sizeof(CFTypeRef), 0);
     if (d) CFDictionaryGetKeysAndValues(d, keys, NULL);
     for (idx = 0; idx < count; idx ++) {
@@ -783,6 +797,7 @@ void _CFPreferencesDomainSetDictionary(CFPreferencesDomainRef domain, CFDictiona
         }
             CFAllocatorDeallocate(alloc, newKeys);
     }
+    _CFPreferencesDomainDeferWrites(domain, false);
 }
 
 CFDictionaryRef _CFPreferencesDomainDeepCopyDictionary(CFPreferencesDomainRef domain) {

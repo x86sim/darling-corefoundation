@@ -43,9 +43,11 @@ static BOOL _rangeCheckRange(__NSCFAttributedString *self, NSRange range)
 
 static BOOL _rangeCheckIndex(__NSCFAttributedString *self, NSUInteger index)
 {
-    if (index > [self length])
+    // The attribute lookup of the underlying CFAttributedString crashes for an index equal to the length, which
+    // macOS rejects as well (black-box observation on macOS 26.7.3 and 10.14.4: NSRangeException).
+    if (index >= [self length])
     {
-        [NSException raise:NSRangeException format:@"index (%d) beyond NSAttributedString bounds (%d)", index, [self length]];
+        [NSException raise:NSRangeException format:@"index (%lu) beyond NSAttributedString bounds (%lu)", (unsigned long)index, (unsigned long)[self length]];
         return NO;
     }
     return YES;
@@ -61,7 +63,7 @@ static BOOL _rangeCheckIndex(__NSCFAttributedString *self, NSUInteger index)
 
 - (void)addAttribute:(NSString *)name value:(id)value range:(NSRange)range
 {
-    NSDictionary *d = @{ name : value };
+    NSDictionary *d = [NSDictionary dictionaryWithObject:value forKey:name];
     [self addAttributes:d range:range];
 }
 

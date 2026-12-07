@@ -161,6 +161,12 @@ NSString *const NSURLDirectoryEntryCountKey = @"NSURLDirectoryEntryCountKey";
 NSString *const NSURLFileIdentifierKey = @"NSURLFileIdentifierKey";
 NSString *const NSURLFileContentIdentifierKey = @"NSURLFileContentIdentifierKey";
 NSString *const NSURLFileProtectionKey = @"NSURLFileProtectionKey";
+// The values reported for NSURLFileProtectionKey. Darling has no data protection classes, so nothing reports them, but they are
+// public constants that callers compare against.
+NSString *const NSURLFileProtectionNone = @"NSURLFileProtectionNone";
+NSString *const NSURLFileProtectionComplete = @"NSURLFileProtectionComplete";
+NSString *const NSURLFileProtectionCompleteUnlessOpen = @"NSURLFileProtectionCompleteUnlessOpen";
+NSString *const NSURLFileProtectionCompleteUntilFirstUserAuthentication = @"NSURLFileProtectionCompleteUntilFirstUserAuthentication";
 NSString *const NSURLThumbnailDictionaryKey = @"NSURLThumbnailDictionaryKey";
 NSString *const NSURLThumbnailKey = @"NSURLThumbnailKey";
 NSString *const NSURLVolumeTypeNameKey = @"NSURLVolumeTypeNameKey";
@@ -317,8 +323,14 @@ static void CFURLLoadLaunchServices(void *context)
 
 static void CFURLEnsureLaunchServices(void)
 {
-    static dispatch_once_t once;
+    static __CFOnceToken once;
+#if !DARLING_NO_LIBDISPATCH
     dispatch_once_f(&once, NULL, CFURLLoadLaunchServices);
+#else
+    CF_ONCE_BEGIN(once)
+        CFURLLoadLaunchServices(NULL);
+    CF_ONCE_END(once);
+#endif
 }
 
 // The item's kind ("Folder", "Application", ...) is what LaunchServices names it.
@@ -424,16 +436,16 @@ static CFTypeRef CFURLCreateContentType(CFURLRef url, CFErrorRef *error)
     if (identifier == NULL)
         return NULL;
 
-    static dispatch_once_t once;
+    static __CFOnceToken once;
     static Class typeClass;
-    dispatch_once(&once, ^{
+    CF_ONCE_BEGIN(once)
         typeClass = objc_getClass("UTType");
         if (typeClass == Nil)
         {
             dlopen("/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers", RTLD_LAZY | RTLD_LOCAL);
             typeClass = objc_getClass("UTType");
         }
-    });
+    CF_ONCE_END(once);
 
     CFTypeRef result = NULL;
     if (typeClass != Nil)
@@ -1060,12 +1072,19 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, CFErro
             resourceReadError(error);
         }
     }
-    else if (CFEqual(key, kCFURLFileSizeKey))
+    else if (CFEqual(key, kCFURLFileSizeKey) || CFEqual(key, kCFURLTotalFileSizeKey) ||
+             CFEqual(key, kCFURLFileAllocatedSizeKey) || CFEqual(key, kCFURLTotalFileAllocatedSizeKey))
     {
+        // The file's size in bytes (or the space it takes on disk), as a CFNumber;
+        // not available for a directory.
         if (CFURLStat(url, &info))
         {
-            int64_t size = info.st_size;
-            value = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &size);
+            if (!S_ISDIR(info.st_mode))
+            {
+                long long size = (CFEqual(key, kCFURLFileSizeKey) || CFEqual(key, kCFURLTotalFileSizeKey))
+                    ? (long long)info.st_size : (long long)info.st_blocks * 512;
+                value = CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &size);
+            }
         }
         else
         {

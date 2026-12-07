@@ -47,6 +47,11 @@ CF_PRIVATE
 + (id)__new:(const id *)objects :(NSUInteger)count :(BOOL)immutable;
 @end
 
+// The one shared empty immutable array. See the QUIRK note at its creation in -[__NSPlaceholderArray initWithObjects:count:].
+CF_PRIVATE
+@interface __NSArrayEmptyShared : __NSArrayI
+@end
+
 CF_PRIVATE
 @interface __NSArrayReverseEnumerator : NSEnumerator {
     NSArray *_obj;
@@ -54,6 +59,57 @@ CF_PRIVATE
 }
 - (id)initWithObject:(NSArray *)object;
 @end
+
+#if !__BLOCKS__
+// Sorting without Blocks: the comparison is a function and a context.
+static CFComparisonResult __NSCompareIndices(CFIndex i1, CFIndex i2, void *context)
+{
+    if (i1 < i2) return kCFCompareLessThan;
+    if (i1 > i2) return kCFCompareGreaterThan;
+    return kCFCompareEqualTo;
+}
+
+static NSInteger __NSCompareUsingSelector(id obj1, id obj2, void *selector)
+{
+    return (NSInteger)((NSComparisonResult (*)(id, SEL, id))objc_msgSend)(obj1, (SEL)selector, obj2);
+}
+
+typedef struct {
+    NSInteger (*function)(id, id, void *);
+    void *context;
+    id *objects;
+} __NSArraySortContext;
+
+static CFComparisonResult __NSArrayCompareObjects(CFIndex i1, CFIndex i2, void *context)
+{
+    __NSArraySortContext *c = (__NSArraySortContext *)context;
+    return (CFComparisonResult)c->function(c->objects[i1], c->objects[i2], c->context);
+}
+
+static NSArray *__NSArraySortedFromRange(NSArray *array, NSRange range, NSUInteger opts, NSInteger (*function)(id, id, void *), void *context)
+{
+    NSUInteger count = range.length;
+    id *objs = malloc(sizeof(id) * (count ? count : 1));
+    CFIndex *indexes = malloc(sizeof(CFIndex) * (count ? count : 1));
+    if (objs == NULL || indexes == NULL)
+    {
+        free(objs);
+        free(indexes);
+        @throw [NSException exceptionWithName:NSMallocException reason:@"unable to allocate space to sort" userInfo:nil];
+    }
+    [array getObjects:objs range:range];
+    __NSArraySortContext sortContext = { function, context, objs };
+    _CFSortIndexesWithFunction(indexes, count, opts, __NSArrayCompareObjects, &sortContext);
+    assert(sizeof(id) == sizeof(CFIndex));
+    for (NSUInteger i = 0; i < count; i++) {
+        indexes[i] = (CFIndex)objs[indexes[i]]; // re-use indexes allocation
+    }
+    free(objs);
+    NSArray *result = [[NSArray alloc] initWithObjects:(id *)indexes count:count];
+    free(indexes);
+    return [result autorelease];
+}
+#endif /* !__BLOCKS__ */
 
 @implementation NSMutableArray (Mutation)
 
@@ -433,6 +489,7 @@ CF_PRIVATE
     {
         return;
     }
+#if __BLOCKS__
     CFSortIndexes((CFIndex *)indices, cnt, 0, ^(CFIndex i1, CFIndex i2) {
         if (i1 < i2)
         {
@@ -447,6 +504,9 @@ CF_PRIVATE
             return kCFCompareEqualTo;
         }
     });
+#else
+    _CFSortIndexesWithFunction((CFIndex *)indices, cnt, 0, __NSCompareIndices, NULL);
+#endif
     for (NSInteger idx = cnt - 1; idx >= 0; idx--)
     {
         [self removeObjectAtIndex:indices[idx]];
@@ -548,6 +608,7 @@ CF_PRIVATE
     }
 }
 
+#if __BLOCKS__
 - (void)sortUsingFunction:(NSInteger (*)(id, id, void *))compare context:(void *)context
 {
     [self sortWithOptions:0 usingComparator:^(id obj1, id obj2){
@@ -561,6 +622,24 @@ CF_PRIVATE
         return ((NSComparisonResult (*)(id, SEL, id))objc_msgSend)(obj1, comparator, obj2);
     }];
 }
+#else
+- (void)sortUsingFunction:(NSInteger (*)(id, id, void *))compare context:(void *)context
+{
+    if ([self count] <= 1) return;
+    NSRange range = NSMakeRange(0, [self count]);
+    NSArray *sorted = __NSArraySortedFromRange(self, range, 0, compare, context);
+    NSUInteger count = [sorted count];
+    id *objs = malloc(sizeof(id) * count);
+    [sorted getObjects:objs range:NSMakeRange(0, count)];
+    [self replaceObjectsInRange:range withObjects:objs count:count];
+    free(objs);
+}
+
+- (void)sortUsingSelector:(SEL)comparator
+{
+    [self sortUsingFunction:__NSCompareUsingSelector context:comparator];
+}
+#endif /* __BLOCKS__ */
 
 - (void)insertObjects:(NSArray *)objects atIndexes:(NSIndexSet *)indices
 {
@@ -637,6 +716,7 @@ CF_PRIVATE
     }
 }
 
+#if __BLOCKS__
 - (void)sortRange:(NSRange)range options:(NSSortOptions)opts usingComparator:(NSComparator)comparator
 {
     if ([self count] <= 1) {
@@ -659,7 +739,9 @@ CF_PRIVATE
     free(indexes);
     free(objs);
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (void)sortUsingComparator:(NSComparator)comparator
 {
     if (comparator == nil)
@@ -669,7 +751,9 @@ CF_PRIVATE
     }
     [self sortRange:NSMakeRange(0, [self count]) options:0 usingComparator:comparator];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (void)sortWithOptions:(NSSortOptions)opts usingComparator:(NSComparator)comparator
 {
     if (comparator == nil)
@@ -679,6 +763,7 @@ CF_PRIVATE
     }
     [self sortRange:NSMakeRange(0, [self count]) options:opts usingComparator:comparator];
 }
+#endif /* __BLOCKS__ */
 
 @end
 
@@ -723,23 +808,29 @@ static CFArrayCallBacks sNSCFArrayCallBacks = {
 static __NSPlaceholderArray *immutablePlaceholder = nil;
 static __NSPlaceholderArray *mutablePlaceholder = nil;
 
+@implementation __NSArrayEmptyShared
+
+SINGLETON_RR()
+
+@end
+
 @implementation __NSPlaceholderArray
 
 + (id)immutablePlaceholder
 {
-    static dispatch_once_t once = 0L;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         immutablePlaceholder = [__NSPlaceholderArray allocWithZone:nil];
-    });
+    CF_ONCE_END(once);
     return immutablePlaceholder;
 }
 
 + (id)mutablePlaceholder
 {
-    static dispatch_once_t once = 0L;
-    dispatch_once(&once, ^{
+    static __CFOnceToken once = 0L;
+    CF_ONCE_BEGIN(once)
         mutablePlaceholder = [__NSPlaceholderArray allocWithZone:nil];
-    });
+    CF_ONCE_END(once);
     return mutablePlaceholder;
 }
 
@@ -759,11 +850,17 @@ static __NSPlaceholderArray *mutablePlaceholder = nil;
     {
         if (cnt == 0)
         {
-            static dispatch_once_t once = 0L;
+            static __CFOnceToken once = 0L;
             static __NSArrayI *__NSArrayI0 = nil;
-            dispatch_once(&once, ^{
-                __NSArrayI0 = [__NSArrayI __new:nil :0 :0];
-            });
+            CF_ONCE_BEGIN(once)
+                // QUIRK: the shared empty array is never deallocated: retain, release and autorelease do nothing and the
+                // retain count is NSUIntegerMax, so a client that over-releases it (or pops a pool holding extra
+                // references) cannot free a shared object. Not in the public documentation. Evidence tier 2: black-box
+                // probe on Mac OS X 10.14.4 and macOS 26.7.3 (x86_64), where [NSArray array], @[] and
+                // [[NSArray alloc] init] return one object whose retainCount is NSUIntegerMax and which is unchanged
+                // after 2000 extra releases. Test: tests/empty-collections-never-deallocated.m.
+                __NSArrayI0 = [__NSArrayEmptyShared __new:nil :0 :0];
+            CF_ONCE_END(once);
             return (__NSPlaceholderArray *)[__NSArrayI0 retain];
         }
         else
@@ -1101,12 +1198,13 @@ SINGLETON_RR()
         {
             return nil;
         }
-        NSFastEnumerationState state;
-        found = [self countByEnumeratingWithState:&state objects:objects count:count];
+        [self getObjects:objects range:NSMakeRange(0, count)];
+        found = count;
     }
     return [NSData dataWithBytesNoCopy:objects length:found * sizeof(id) freeWhenDone:YES];
 }
 
+#if __BLOCKS__
 - (NSArray *)sortedArrayFromRange:(NSRange)range options:(NSSortOptions)opts usingComparator:(NSComparator)cmptr
 {
     if (cmptr == nil)
@@ -1166,12 +1264,14 @@ SINGLETON_RR()
     }
     return [arr autorelease];
 }
+#endif /* __BLOCKS__ */
 
 - (NSArray *)sortedArrayUsingFunction:(NSInteger (*)(id, id, void *))comparator context:(void *)context
 {
     return [self sortedArrayUsingFunction:comparator context:context hint:nil];
 }
 
+#if __BLOCKS__
 - (NSArray *)sortedArrayUsingFunction:(NSInteger (*)(id, id, void *))comparator context:(void *)context hint:(NSData *)hint
 {
 #warning TODO:  USE HINT
@@ -1186,16 +1286,31 @@ SINGLETON_RR()
         return (NSComparisonResult)[obj1 performSelector:(comparator) withObject:obj2];
     }];
 }
+#else
+- (NSArray *)sortedArrayUsingFunction:(NSInteger (*)(id, id, void *))comparator context:(void *)context hint:(NSData *)hint
+{
+    return __NSArraySortedFromRange(self, NSMakeRange(0, [self count]), 0, comparator, context);
+}
 
+- (NSArray *)sortedArrayUsingSelector:(SEL)comparator
+{
+    return __NSArraySortedFromRange(self, NSMakeRange(0, [self count]), 0, __NSCompareUsingSelector, comparator);
+}
+#endif /* __BLOCKS__ */
+
+#if __BLOCKS__
 - (NSArray *)sortedArrayUsingComparator:(NSComparator)comparator
 {
     return [self sortedArrayWithOptions:NSSortStable usingComparator:comparator];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSArray *)sortedArrayWithOptions:(NSSortOptions)opts usingComparator:(NSComparator)comparator
 {
     return [self sortedArrayFromRange:NSMakeRange(0, [self count]) options:opts usingComparator:comparator];
 }
+#endif /* __BLOCKS__ */
 
 - (NSArray *)subarrayWithRange:(NSRange)range
 {
@@ -1312,11 +1427,14 @@ SINGLETON_RR()
     return [self objectAtIndex:idx];
 }
 
+#if __BLOCKS__
 - (void)enumerateObjectsUsingBlock:(void (^)(id obj, NSUInteger idx, BOOL *stop))block
 {
     [self enumerateObjectsWithOptions:0 usingBlock:block];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (void)enumerateObjectsWithOptions:(NSEnumerationOptions)opts usingBlock:(void (^)(id obj, NSUInteger idx, BOOL *stop))block
 {
     NSUInteger len = [self count];
@@ -1372,7 +1490,9 @@ SINGLETON_RR()
         }
     }
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (void)enumerateObjectsAtIndexes:(NSIndexSet *)s options:(NSEnumerationOptions)opts usingBlock:(void (^)(id obj, NSUInteger idx, BOOL *stop))block
 {
     if (block == nil)
@@ -1386,12 +1506,16 @@ SINGLETON_RR()
     }];
     [indexes release];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSUInteger)indexOfObjectPassingTest:(BOOL (^)(id obj, NSUInteger idx, BOOL *stop))predicate
 {
     return [self indexOfObjectWithOptions:0 passingTest:predicate];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSUInteger)indexOfObjectWithOptions:(NSEnumerationOptions)opts passingTest:(BOOL (^)(id obj, NSUInteger idx, BOOL *stop))predicate
 {
     NSUInteger len = [self count];
@@ -1464,7 +1588,9 @@ SINGLETON_RR()
     }
     return found;
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSUInteger)indexOfObjectAtIndexes:(NSIndexSet *)s options:(NSEnumerationOptions)opts passingTest:(BOOL (^)(id obj, NSUInteger idx, BOOL *stop))predicate
 {
     __block NSUInteger found = NSNotFound;
@@ -1475,7 +1601,9 @@ SINGLETON_RR()
     }];
     return found;
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSIndexSet *)indexesOfObjectsPassingTest:(BOOL (^)(id obj, NSUInteger idx, BOOL *stop))predicate
 {
     // NOTE: NS(Mutable)IndexSet is an upward linkage into Foundation
@@ -1495,7 +1623,9 @@ SINGLETON_RR()
     }
     return (NSIndexSet *)[indexSet autorelease];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSIndexSet *)indexesOfObjectsWithOptions:(NSEnumerationOptions)opts passingTest:(BOOL (^)(id obj, NSUInteger idx, BOOL *stop))predicate
 {
     NSObject *indices = [[objc_getClass("NSMutableIndexSet") alloc] init];
@@ -1565,7 +1695,9 @@ SINGLETON_RR()
     }
     return (NSIndexSet *)[indices autorelease];
 }
+#endif /* __BLOCKS__ */
 
+#if __BLOCKS__
 - (NSIndexSet *)indexesOfObjectsAtIndexes:(NSIndexSet *)s options:(NSEnumerationOptions)opts passingTest:(BOOL (^)(id obj, NSUInteger idx, BOOL *stop))predicate
 {
     NSObject *indices = [[objc_getClass("NSMutableIndexSet") alloc] init];
@@ -1577,102 +1709,71 @@ SINGLETON_RR()
     }];
     return (NSIndexSet *)[indices autorelease];
 }
+#endif /* __BLOCKS__ */
 
-- (NSUInteger)indexOfObject:(id)obj inSortedRange:(NSRange)r options:(NSBinarySearchingOptions)opts usingComparator:(NSComparator)comparator
+#if __BLOCKS__
+// Also used by NSOrderedSet.
+CF_PRIVATE
+NSUInteger _NSBinarySearch(id collection, id obj, NSRange r, NSBinarySearchingOptions opts, NSComparator comparator)
 {
-    NSUInteger count = [self count];
+    // Both end points at once make no sense; macOS raises (checked on macOS 26.7.3 and 10.14.4).
+    if ((opts & NSBinarySearchingFirstEqual) && (opts & NSBinarySearchingLastEqual))
+    {
+        [NSException raise:NSInvalidArgumentException format:@"NSBinarySearchingFirstEqual and NSBinarySearchingLastEqual are mutually exclusive"];
+    }
+
+    NSUInteger count = [collection count];
     if (NSMaxRange(r) > count)
     {
-        CFStringRef reason = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("range {%d, %d} beyond array bounds (%d)"), r.location, r.length, count);
-        @throw [NSException exceptionWithName:NSRangeException reason:(NSString *)reason userInfo:nil];
-        CFRelease(reason);
+        [NSException raise:NSRangeException format:@"range {%lu, %lu} beyond array bounds (%lu)", (unsigned long)r.location, (unsigned long)r.length, (unsigned long)count];
         return 0;
     }
-    if (count == 0) {
-        if (opts & NSBinarySearchingInsertionIndex) {
-            return 0;
-        } else {
-            return NSNotFound;
+
+    // Find where the objects begin that don't come before obj, or for
+    // NSBinarySearchingLastEqual, those that come after it.
+    BOOL last = (opts & NSBinarySearchingLastEqual) != 0;
+    NSUInteger low = r.location;
+    NSUInteger high = NSMaxRange(r);
+    while (low < high)
+    {
+        NSUInteger mid = low + (high - low) / 2;
+        NSComparisonResult result = comparator([collection objectAtIndex:mid], obj);
+        if (result == NSOrderedAscending || (last && result == NSOrderedSame))
+        {
+            low = mid + 1;
+        }
+        else
+        {
+            high = mid;
         }
     }
-    return [self _indexOfObject:obj inSortedRange:r options:opts usingComparator:comparator];
 
-}
-
-- (NSUInteger)_indexOfObject:(id)obj inSortedRange:(NSRange)r options:(NSBinarySearchingOptions)opts usingComparator:(NSComparator)comparator {
-    NSUInteger minIndex = r.location;
-    NSUInteger midIndex = (r.length / 2) + r.location;
-    NSUInteger maxIndex = NSMaxRange(r) - 1;
-    id mid = [self objectAtIndex:midIndex];
-    NSComparisonResult result = comparator(mid, obj);
-    switch (result)
+    if (opts & NSBinarySearchingInsertionIndex)
     {
-        case NSOrderedAscending:
-            if ((opts & NSBinarySearchingInsertionIndex) && midIndex == maxIndex)
-            {
-                return maxIndex + 1;
-            }
-            else if (midIndex == maxIndex)
-            {
-                return NSNotFound;
-            }
-            else
-            {
-                return [self _indexOfObject:obj inSortedRange:NSMakeRange(midIndex + 1, maxIndex - midIndex) options:opts usingComparator:comparator];
-            }
-            break;
-        case NSOrderedDescending:
-            if ((opts & NSBinarySearchingInsertionIndex) && (midIndex == minIndex))
-            {
-                return minIndex;
-            }
-            else if (midIndex == minIndex)
-            {
-                return NSNotFound;
-            }
-            else
-            {
-                return [self _indexOfObject:obj inSortedRange:NSMakeRange(minIndex, midIndex - minIndex) options:opts usingComparator:comparator];
-            }
-        case NSOrderedSame:
-            if (opts & NSBinarySearchingFirstEqual)
-            {
-                for (NSUInteger idx = midIndex; ; idx--)
-                {
-                    mid = [self objectAtIndex:idx];
-                    result = comparator(mid, obj);
-                    if (result != NSOrderedSame)
-                    {
-                        return idx + 1;
-                    }
-                    if (idx == 0)
-                    {
-                        break;
-                    }
-                }
-                return 0; //At this point is safe to assume that all the objects compared as equal in the range [0,midIndex]
-            }
-            else if (opts & NSBinarySearchingLastEqual)
-            {
-                for (NSUInteger idx = midIndex + 1; idx < [self count]; idx++)
-                {
-                    mid = [self objectAtIndex:idx];
-                    result = comparator(mid, obj);
-                    if (result != NSOrderedSame)
-                    {
-                        return idx;
-                    }
-                }
-                return [self count]; //At this point is safe to assume that all the objects compared as equal in the range [midIndex, count)
-            }
-            else
-            {
-                return midIndex;
-            }
-            break;
+        return low;
     }
-    return NSNotFound;
+    if (last)
+    {
+        if (low == r.location)
+        {
+            return NSNotFound;
+        }
+        low--;
+    }
+    if (low == NSMaxRange(r) || comparator([collection objectAtIndex:low], obj) != NSOrderedSame)
+    {
+        return NSNotFound;
+    }
+    return low;
 }
+#endif /* __BLOCKS__ */
+
+#if __BLOCKS__
+- (NSUInteger)indexOfObject:(id)obj inSortedRange:(NSRange)r options:(NSBinarySearchingOptions)opts usingComparator:(NSComparator)comparator
+{
+    return _NSBinarySearch(self, obj, r, opts, comparator);
+}
+#endif /* __BLOCKS__ */
 
 @end
 
@@ -1752,14 +1853,9 @@ SINGLETON_RR()
     return [[[self alloc] initWithContentsOfURL:url] autorelease];
 }
 
-// like `dictionaryWithContentsOfURL:error:`, this is a quick and dirty implementation to satisfy users of the new variants (namely, trustd)
 + (instancetype)arrayWithContentsOfURL:(NSURL *)url error:(NSError**)error
 {
-    NSArray* tmp = [self arrayWithContentsOfURL:url];
-    if (tmp == nil && error != NULL) {
-        *error = [NSError errorWithDomain:@"NSArrayErrorDomain" code:-1 userInfo:nil];
-    }
-    return tmp;
+    return [[[self alloc] initWithContentsOfURL:url error:error] autorelease];
 }
 
 - (instancetype)initWithObjects:(const id [])objects count:(NSUInteger)cnt

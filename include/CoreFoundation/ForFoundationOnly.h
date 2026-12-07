@@ -79,8 +79,12 @@ CF_EXPORT const CFStringRef _kCFBundleResolvedPathKey;
 CF_EXPORT const CFStringRef _kCFBundlePrincipalClassKey;
 
 #if __BLOCKS__
-CF_EXPORT CFTypeRef _CFBundleCopyFindResources(CFBundleRef bundle, CFURLRef bundleURL, CFArrayRef _unused_pass_null_, CFStringRef resourceName, CFStringRef resourceType, CFStringRef subPath, CFStringRef lproj, Boolean returnArray, Boolean localized, Boolean (^predicate)(CFStringRef filename, Boolean *stop));
+typedef Boolean (^_CFBundleResourcePredicate)(CFStringRef filename, Boolean *stop);
+#else
+// Blocks are not available: the predicate is always NULL
+typedef void *_CFBundleResourcePredicate;
 #endif
+CF_EXPORT CFTypeRef _CFBundleCopyFindResources(CFBundleRef bundle, CFURLRef bundleURL, CFArrayRef _unused_pass_null_, CFStringRef resourceName, CFStringRef resourceType, CFStringRef subPath, CFStringRef lproj, Boolean returnArray, Boolean localized, _CFBundleResourcePredicate predicate);
 
 CF_EXPORT Boolean _CFBundleLoadExecutableAndReturnError(CFBundleRef bundle, Boolean forceGlobal, CFErrorRef *error);
 CF_EXPORT CFErrorRef _CFBundleCreateError(CFAllocatorRef allocator, CFBundleRef bundle, CFIndex code);
@@ -111,6 +115,9 @@ typedef struct {
     CFDictionaryRef (*copyDomainDictionary)(CFTypeRef context, void *domain);
     /* HACK - see comment on _CFPreferencesDomainSetIsWorldReadable(), below */
     void	(*setIsWorldReadable)(CFTypeRef context, void *domain, Boolean isWorldReadable);
+    /* Optional. Domains that store each change at once (the file-backed ones) are told that a batch of changes starts
+       (defer true) or ends (defer false), so that the batch is stored once, when it ends. Calls nest. */
+    void	(*deferWrites)(CFTypeRef context, void *domain, Boolean defer);
 } _CFPreferencesDomainCallBacks;
 
 CF_EXPORT CFAllocatorRef __CFPreferencesAllocator(void);
