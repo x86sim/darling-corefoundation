@@ -4967,6 +4967,21 @@ CFURLRef CFURLCreateFileReferenceURL(CFAllocatorRef alloc, CFURLRef url, CFError
 #include <CoreServices/FileManager.h>
 #include <sys/stat.h>
 #include <dlfcn.h>
+#include <pthread.h>
+
+static OSStatus (*FSRefMakePath_ptr)(const struct FSRef *ref, UInt8 *path, UInt32 pathBufferSize) = NULL;
+static OSStatus (*FSPathMakeRef_ptr)(const UInt8 *path, struct FSRef *ref, Boolean *isDirectory) = NULL;
+static pthread_once_t sCoreServicesFSRefOnce = PTHREAD_ONCE_INIT;
+
+static void initCoreServicesFSRef(void)
+{
+    void *lib = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_GLOBAL);
+    if (!lib)
+        return;
+
+    *((void **)&FSRefMakePath_ptr) = dlsym(lib, "FSRefMakePath");
+    *((void **)&FSPathMakeRef_ptr) = dlsym(lib, "FSPathMakeRef");
+}
 
 CFURLRef
 CFURLCreateFromFSRef (CFAllocatorRef alloc, const FSRefPtr fsRef)
@@ -4974,57 +4989,61 @@ CFURLCreateFromFSRef (CFAllocatorRef alloc, const FSRefPtr fsRef)
     char path[4096];
     struct stat st;
     Boolean isDir = false;
-    static OSStatus (*FSRefMakePath_ptr)(const struct FSRef *ref, UInt8 *path, UInt32 pathBufferSize) = NULL;
 
-    if (!FSRefMakePath_ptr)
-    {
-        void* lib = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_GLOBAL);
-        if (!lib)
-            return NULL;
-
-        *((void**) &FSRefMakePath_ptr) = dlsym(lib, "FSRefMakePath");
-
-        if (!FSRefMakePath_ptr)
-            return NULL;
-    }
-
-    if (FSRefMakePath_ptr(fsRef, (uint8_t*) path, sizeof(path)))
+    if (!fsRef)
         return NULL;
 
-    if (stat(path, &st))
+    pthread_once(&sCoreServicesFSRefOnce, initCoreServicesFSRef);
+    if (!FSRefMakePath_ptr)
+        return NULL;
+
+    if (FSRefMakePath_ptr(fsRef, (uint8_t*) path, sizeof(path)) != 0)
+        return NULL;
+
+    if (lstat(path, &st) == 0)
         isDir = S_ISDIR(st.st_mode);
 
-    return CFURLCreateFromFileSystemRepresentation(alloc,path, strlen(path), isDir);
+    return CFURLCreateFromFileSystemRepresentation(alloc, (const UInt8 *)path, strlen(path), isDir);
 }
 
 Boolean CFURLGetFSRef(CFURLRef urlref, FSRefPtr fsref)
 {
     char* buf;
     CFIndex len;
-    CFStringRef sref = CFURLCopyFileSystemPath(urlref, kCFURLPOSIXPathStyle);
+    CFStringRef sref;
     Boolean rv;
-    static OSStatus (*FSPathMakeRef_ptr)(const UInt8 *path, struct FSRef *ref, Boolean *isDirectory);
 
+    if (!urlref || !fsref || !_CFURLIsFileURL(urlref))
+        return false;
+
+    sref = CFURLCopyFileSystemPath(urlref, kCFURLPOSIXPathStyle);
     if (!sref)
         return false;
 
+    pthread_once(&sCoreServicesFSRefOnce, initCoreServicesFSRef);
     if (!FSPathMakeRef_ptr)
     {
-        void* lib = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_GLOBAL);
-        if (!lib)
-            return false;
-
-        *((void**) &FSPathMakeRef_ptr) = dlsym(lib, "FSPathMakeRef");
-        if (!FSPathMakeRef_ptr)
-            return false;
+        CFRelease(sref);
+        return false;
     }
 
     len = CFStringGetMaximumSizeForEncoding(CFStringGetLength(sref), kCFStringEncodingUTF8);
-    buf = malloc(len + 1);
+    if (len < 0)
+    {
+        CFRelease(sref);
+        return false;
+    }
+    buf = malloc((size_t)len + 1);
+    if (!buf)
+    {
+        CFRelease(sref);
+        return false;
+    }
 
-    if (!CFStringGetCString(sref, buf, len, kCFStringEncodingUTF8))
+    if (!CFStringGetCString(sref, buf, len + 1, kCFStringEncodingUTF8))
     {
         free(buf);
+        CFRelease(sref);
         return false;
     }
 
@@ -5036,3 +5055,41 @@ Boolean CFURLGetFSRef(CFURLRef urlref, FSRefPtr fsref)
     return rv;
 }
 
+
+// QUIRK: the private _CFURLCopyPromiseURLOfLogicalURL(logicalURL) answers a retained file URL for the
+// placeholder of a not-downloaded cloud item: the URL with its last path component replaced by
+// ".<last component>.icloud" (the parent directory stays the same), whether or not the item exists and
+// whatever kind of item it is. A URL that is not a file URL, and NULL, answer NULL. It takes the one
+// argument and leaves any error out-parameter alone. Nothing is checked on the name: the last
+// component of "/" or ".." is used as it is, as on macOS.
+// Evidence: black-box observation (tier 2) on macOS 26.1 arm64, 26.7.3 x86_64 and 10.14.4 x86_64
+// through dlsym (existing and missing files, directories with and without a trailing slash, symlinks,
+// a relative URL with a base, "..", "/", a non-file URL, NULL: identical on the two x86_64 systems).
+// Test: tests/CFURLCopyPromiseURLOfLogicalURL.c
+CFURLRef _CFURLCopyPromiseURLOfLogicalURL(CFURLRef logicalURL)
+{
+    if (logicalURL == NULL || !_CFURLIsFileURL(logicalURL))
+        return NULL;
+
+    CFAllocatorRef alloc = CFGetAllocator(logicalURL);
+    CFStringRef last = CFURLCopyLastPathComponent(logicalURL);
+    if (last == NULL)
+        return NULL;
+    CFURLRef parent = CFURLCreateCopyDeletingLastPathComponent(alloc, logicalURL);
+    if (parent == NULL) {
+        CFRelease(last);
+        return NULL;
+    }
+
+    CFStringRef promiseName = CFStringCreateWithFormat(alloc, NULL, CFSTR(".%@.icloud"), last);
+    CFRelease(last);
+    if (promiseName == NULL) {
+        CFRelease(parent);
+        return NULL;
+    }
+
+    CFURLRef promiseURL = CFURLCreateCopyAppendingPathComponent(alloc, parent, promiseName, false);
+    CFRelease(promiseName);
+    CFRelease(parent);
+    return promiseURL;
+}
