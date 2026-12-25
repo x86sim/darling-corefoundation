@@ -626,10 +626,12 @@ CF_INLINE Boolean _CFIsCFObject(const void *obj) {
 	if (typeID < __CFRuntimeClassTableSize && cls == (Class)__CFRuntimeObjCClassTable[typeID]) return 1;
 	// A constant string compiled into a cache-served image carries that image's __NSCFConstantString class object, a
 	// different object from ours with the same name. It is still a CF constant string, so identify it by class name,
-	// but only when the object's flags say string (so other objects never reach class_getName) and the class is not a
-	// metaclass (the Class object __NSCFConstantString has a metaclass of the same name). Tested by
-	// tests/cache-constant-string-class.m.
-	return typeID == CFStringGetTypeID() && !class_isMetaClass(cls) && _CFIsConstantStringClassByName(cls);
+	// but only when the object's flags say string (so other objects never reach class_getName). cls may be unrealized
+	// there, so class_isMetaClass (which asserts isRealized) is not usable: when obj is itself the Class object
+	// __NSCFConstantString, cls is its metaclass of the same name, and that metaclass's own class is the root
+	// metaclass, which has another name. For a real string, cls's class is the same-named metaclass.
+	// Tested by tests/cache-constant-string-class.m.
+	return typeID == CFStringGetTypeID() && _CFIsConstantStringClassByName(cls) && _CFIsConstantStringClassByName(object_getClass((id)cls));
 }
 
 #define CF_IS_OBJC(typeID, obj) (!_CFIsCFObject(obj))
@@ -894,6 +896,11 @@ CF_PRIVATE void __CFAttributedStringInitialize(void);
 // +[NSError setUserInfoValueProviderForDomain:provider:], gives for a key;
 // NULL when the domain has none or it gives nil. Defined in NSError.m.
 CF_PRIVATE CFTypeRef _CFErrorCopyValueFromProvider(CFErrorRef err, CFStringRef key);
+
+// Per-URL resource property cache owned by Darling's CFURL/NSURL property APIs,
+// kept separate from url->_resourceInfo (which belongs to CoreServicesInternal).
+CF_PRIVATE CFMutableDictionaryRef __CFURLCopyPropertyCache(CFURLRef url);
+CF_PRIVATE CFMutableDictionaryRef __CFURLCopyOrInstallPropertyCache(CFURLRef url, CFMutableDictionaryRef candidate);
 
 CF_EXTERN_C_END
 

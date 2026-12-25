@@ -14,6 +14,8 @@
 #import <Foundation/NSString.h>
 #import "NSCalendarInternal.h"
 #import "NSObjectInternal.h"
+#include <math.h>
+#include <stdlib.h>
 
 NSString *const NSCalendarDayChangedNotification = @"NSCalendarDayChangedNotification";
 
@@ -54,6 +56,17 @@ const NSCalendarIdentifier NSCalendarIdentifierVietnamese = @"vietnamese";
 const NSCalendarIdentifier NSCalendarIdentifierVikram = @"vikram";
 
 
+@interface _NSPlaceholderCalendar : __NSCFCalendar
+@end
+
+@implementation _NSPlaceholderCalendar
+SINGLETON_RR()
+- (BOOL)_isDeallocating { return NO; }
+- (BOOL)_tryRetain { return YES; }
+- (BOOL)isEqual:(id)other { return other == self; }
+- (NSUInteger)hash { return (NSUInteger)(uintptr_t)self; }
+@end
+
 @implementation NSCalendar
 
 + (id)allocWithZone:(NSZone *)zone
@@ -61,9 +74,9 @@ const NSCalendarIdentifier NSCalendarIdentifierVikram = @"vikram";
     if (self == [NSCalendar class])
     {
         static __CFOnceToken once = 0L;
-        static __NSCFCalendar *placeholder = nil;
+        static _NSPlaceholderCalendar *placeholder = nil;
         CF_ONCE_BEGIN(once)
-            placeholder = [__NSCFCalendar allocWithZone:nil];
+            placeholder = [_NSPlaceholderCalendar allocWithZone:nil];
         CF_ONCE_END(once);
         return placeholder;
     }
@@ -113,7 +126,7 @@ const NSCalendarIdentifier NSCalendarIdentifierVikram = @"vikram";
 
 #define MAX_COMPS 17
 
-static int makeCFCalendarComponentVector(NSDateComponents *comps, int *componentVector, char *format)
+static int makeCFCalendarComponentVector(NSDateComponents *comps, int *componentVector, char *format, BOOL forAdding)
 {
     NSInteger era = [comps era];
     NSInteger year = [comps year];
@@ -139,6 +152,12 @@ static int makeCFCalendarComponentVector(NSDateComponents *comps, int *component
     {
         componentVector[count] = year;
         format[count++] = 'y';
+    }
+    // Adding must apply both years before month, as differences take them; composing keeps its order.
+    if (forAdding && yearForWeekOfYear != NSDateComponentUndefined)
+    {
+        componentVector[count] = yearForWeekOfYear;
+        format[count++] = 'Y';
     }
     if (month != NSDateComponentUndefined)
     {
@@ -167,7 +186,8 @@ static int makeCFCalendarComponentVector(NSDateComponents *comps, int *component
     }
     if (nanosecond != NSDateComponentUndefined)
     {
-        componentVector[count] = nanosecond / NSEC_PER_MSEC;
+        // Signed division (NSEC_PER_MSEC is unsigned on Darwin); narrowed to int like other fields for ICU ucal.
+        componentVector[count] = (int)(nanosecond / (NSInteger)NSEC_PER_MSEC);
         format[count++] = 'S';
     }
     if (weekOfYear != NSDateComponentUndefined)
@@ -180,7 +200,7 @@ static int makeCFCalendarComponentVector(NSDateComponents *comps, int *component
         componentVector[count] = weekOfMonth;
         format[count++] = 'W';
     }
-    if (yearForWeekOfYear != NSDateComponentUndefined)
+    if (!forAdding && yearForWeekOfYear != NSDateComponentUndefined)
     {
         componentVector[count] = yearForWeekOfYear;
         format[count++] = 'Y';
@@ -236,17 +256,17 @@ static int makeCFCalendarComponentsVector(NSUInteger unitFlags, int *componentVe
     {
         format[count++] = 'y';
     }
+    if ((unitFlags & NSCalendarUnitYearForWeekOfYear) != 0)
+    {
+        format[count++] = 'Y';
+    }
     if ((unitFlags & NSCalendarUnitMonth) != 0 ||
         (unitFlags & NSCalendarUnitQuarter) != 0)
     {
         format[count++] = 'M';
     }
-    // Differences are taken in format order, so week units must precede
-    // day or the day count absorbs them. Keep in sync with componentsFromVector.
-    if ((unitFlags & NSCalendarUnitYearForWeekOfYear) != 0)
-    {
-        format[count++] = 'Y';
-    }
+    // Differences are taken in format order, so both years must precede month, and week
+    // units day, or the smaller unit absorbs them. Keep in sync with componentsFromVector.
     if ((unitFlags & NSCalendarUnitWeekOfYear) != 0)
     {
         format[count++] = 'w';
@@ -286,7 +306,7 @@ static int makeCFCalendarComponentsVector(NSUInteger unitFlags, int *componentVe
 
     format[count] = '\0'; // ensure terminator since _CFCalendarDecomposeAbsoluteTimeV iterates on the formatter
 
-    for (NSUInteger idx = 0; idx < MAX_COMPS; idx++)
+    for (int idx = 0; idx < count; idx++)
     {
         v[idx] = &componentVector[idx];
     }
@@ -306,6 +326,10 @@ static NSDateComponents *componentsFromVector(NSCalendar *self, NSUInteger unitF
     {
         [comps setYear:componentVector[count++]];
     }
+    if ((unitFlags & NSCalendarUnitYearForWeekOfYear) != 0)
+    {
+        [comps setYearForWeekOfYear:componentVector[count++]];
+    }
     int month = -1;
     if ((unitFlags & NSCalendarUnitMonth) != 0 ||
         (unitFlags & NSCalendarUnitQuarter) != 0)
@@ -315,10 +339,6 @@ static NSDateComponents *componentsFromVector(NSCalendar *self, NSUInteger unitF
         {
             [comps setMonth:month];
         }
-    }
-    if ((unitFlags & NSCalendarUnitYearForWeekOfYear) != 0)
-    {
-        [comps setYearForWeekOfYear:componentVector[count++]];
     }
     if ((unitFlags & NSCalendarUnitWeekOfYear) != 0)
     {
@@ -396,7 +416,7 @@ US Locale Fiscal Quarters:
     }
     if ((unitFlags & NSCalendarUnitNanosecond) != 0)
     {
-        [comps setNanosecond:NSEC_PER_MSEC * componentVector[count++]];
+        [comps setNanosecond:(NSInteger)NSEC_PER_MSEC * (NSInteger)componentVector[count++]];
     }
     if ((unitFlags & NSCalendarUnitWeekday) != 0)
     {
@@ -433,17 +453,71 @@ US Locale Fiscal Quarters:
     CFAbsoluteTime startingAT = [startingDate timeIntervalSinceReferenceDate];
     CFAbsoluteTime resultAT = [resultDate timeIntervalSinceReferenceDate];
 
+    // CF counts nanoseconds as int milliseconds, so take them from the dates and ask it for seconds.
+    const int64_t perSecond = NSEC_PER_SEC;
+    BOOL wantsNanosecond = (unitFlags & NSCalendarUnitNanosecond) != 0;
+    BOOL onlyNanosecond = wantsNanosecond &&
+        (unitFlags & ~(NSUInteger)(NSCalendarUnitNanosecond | NSCalendarUnitCalendar | NSCalendarUnitTimeZone)) == 0;
+    NSUInteger cfFlags = unitFlags;
+    double wholeSeconds = 0;
+    int64_t nanosecond = 0;
+    if (wantsNanosecond)
+    {
+        double interval = resultAT - startingAT;
+        if (!isfinite(interval))
+        {
+            return nil;
+        }
+        nanosecond = llround(modf(interval, &wholeSeconds) * perSecond);
+        if (llabs(nanosecond) == perSecond)
+        {
+            wholeSeconds += copysign(1, interval);
+            nanosecond = 0;
+        }
+        cfFlags &= ~(NSUInteger)NSCalendarUnitNanosecond;
+        if (!onlyNanosecond)
+        {
+            cfFlags |= NSCalendarUnitSecond;
+        }
+        // Same larger units, and no rounding in CF that could disagree with the remainder.
+        startingAT = floor(startingAT);
+        resultAT = startingAT + wholeSeconds;
+    }
+
     char format[MAX_COMPS];
     int componentVector[MAX_COMPS];
     int *v[MAX_COMPS];
-    int count = makeCFCalendarComponentsVector(unitFlags, componentVector, v, format);
+    int count = makeCFCalendarComponentsVector(cfFlags, componentVector, v, format);
 
-    if (!_CFCalendarGetComponentDifferenceV((CFCalendarRef)self, startingAT, resultAT, (CFOptionFlags)opts, format, v, count))
+    if (!onlyNanosecond && !_CFCalendarGetComponentDifferenceV((CFCalendarRef)self, startingAT, resultAT, (CFOptionFlags)opts, format, v, count))
     {
         return nil;
     }
 
-    return componentsFromVector(self, unitFlags, componentVector);
+    NSDateComponents *comps = componentsFromVector(self, cfFlags, componentVector);
+    if (wantsNanosecond)
+    {
+        // Seconds the caller did not ask for belong to the nanosecond field.
+        if ((unitFlags & NSCalendarUnitSecond) == 0)
+        {
+            double seconds = onlyNanosecond ? wholeSeconds : [comps second];
+            if (fabs(seconds) >= INT64_MAX / perSecond)
+            {
+                return nil;
+            }
+            nanosecond += (int64_t)seconds * perSecond;
+            if (nanosecond > NSIntegerMax || nanosecond < NSIntegerMin)
+            {
+                return nil;
+            }
+            if (!onlyNanosecond)
+            {
+                [comps setSecond:NSDateComponentUndefined];
+            }
+        }
+        [comps setNanosecond:nanosecond];
+    }
+    return comps;
 }
 
 - (NSDate *)dateByAddingComponents:(NSDateComponents *)comps toDate:(NSDate *)date options:(NSUInteger)opts
@@ -462,10 +536,14 @@ US Locale Fiscal Quarters:
     char format[MAX_COMPS];
     int componentVector[MAX_COMPS];
 
-    int count = makeCFCalendarComponentVector(comps, componentVector, format);
+    int count = makeCFCalendarComponentVector(comps, componentVector, format, YES);
+    if (count == 0)
+    {
+        return [NSDate dateWithTimeIntervalSinceReferenceDate:absTime];
+    }
 
     // TODO handle "yMldHms" for day of week - also era, nanoseconds, etc.
-    if (!_CFCalendarAddComponentsV((CFCalendarRef)self, &absTime, opts, format, componentVector, strlen(format)))
+    if (!_CFCalendarAddComponentsV((CFCalendarRef)self, &absTime, opts, format, componentVector, count))
     {
         return nil;
     }
@@ -506,7 +584,7 @@ US Locale Fiscal Quarters:
     char format[MAX_COMPS];
     int componentVector[MAX_COMPS];
 
-    int count = makeCFCalendarComponentVector(comps, componentVector, format);
+    int count = makeCFCalendarComponentVector(comps, componentVector, format, NO);
 
     CFAbsoluteTime absTime;
 
@@ -520,10 +598,14 @@ US Locale Fiscal Quarters:
 
 - (BOOL)rangeOfUnit:(NSCalendarUnit)unit startDate:(NSDate **)datep interval:(NSTimeInterval *)tip forDate:(NSDate *)date
 {
+    if (date == nil)
+    {
+        return NO;
+    }
     CFTimeInterval at = [date timeIntervalSinceReferenceDate];
     CFTimeInterval start = at;
     BOOL success = CFCalendarGetTimeRangeOfUnit((CFCalendarRef)self, (CFCalendarUnit)unit, at, &start, (CFTimeInterval *)tip);
-    if (datep)
+    if (success && datep)
     {
         *datep = [NSDate dateWithTimeIntervalSinceReferenceDate:start];
     }
@@ -532,25 +614,40 @@ US Locale Fiscal Quarters:
 
 - (NSUInteger)ordinalityOfUnit:(NSCalendarUnit)smaller inUnit:(NSCalendarUnit)larger forDate:(NSDate *)date
 {
-    return CFCalendarGetOrdinalityOfUnit((CFCalendarRef)self, (CFCalendarUnit)smaller, (CFCalendarUnit)larger, [date timeIntervalSinceReferenceDate]);
+    if (date == nil)
+    {
+        return NSNotFound;
+    }
+    CFIndex ordinality = CFCalendarGetOrdinalityOfUnit((CFCalendarRef)self, (CFCalendarUnit)smaller, (CFCalendarUnit)larger, [date timeIntervalSinceReferenceDate]);
+    return ordinality == kCFNotFound ? NSNotFound : ordinality;
+}
+
+// CF reports "no range" as kCFNotFound, which as an NSUInteger is not NSNotFound.
+static NSRange rangeFromCFRange(CFRange r)
+{
+    return NSMakeRange(r.location == kCFNotFound ? NSNotFound : r.location, r.length == kCFNotFound ? NSNotFound : r.length);
 }
 
 - (NSRange)rangeOfUnit:(NSCalendarUnit)smaller inUnit:(NSCalendarUnit)larger forDate:(NSDate *)date
 {
+    if (date == nil)
+    {
+        return NSMakeRange(NSNotFound, 0);
+    }
     CFRange r = CFCalendarGetRangeOfUnit((CFCalendarRef)self, (CFCalendarUnit)smaller, (CFCalendarUnit)larger, [date timeIntervalSinceReferenceDate]);
-    return NSMakeRange(r.location, r.length);
+    return rangeFromCFRange(r);
 }
 
 - (NSRange)minimumRangeOfUnit:(NSCalendarUnit)unit
 {
     CFRange r = CFCalendarGetMinimumRangeOfUnit((CFCalendarRef)self, (CFCalendarUnit)unit);
-    return NSMakeRange(r.location, r.length);
+    return rangeFromCFRange(r);
 }
 
 - (NSRange)maximumRangeOfUnit:(NSCalendarUnit)unit
 {
     CFRange r = CFCalendarGetMaximumRangeOfUnit((CFCalendarRef)self, (CFCalendarUnit)unit);
-    return NSMakeRange(r.location, r.length);
+    return rangeFromCFRange(r);
 }
 
 - (NSDate *)gregorianStartDate
@@ -595,6 +692,16 @@ US Locale Fiscal Quarters:
 
 - (void)setLocale:(NSLocale *)locale
 {
+    if (locale == nil)
+    {
+        CFLocaleRef current = CFLocaleCopyCurrent();
+        if (current != NULL)
+        {
+            CFCalendarSetLocale((CFCalendarRef)self, current);
+            CFRelease(current);
+        }
+        return;
+    }
     CFCalendarSetLocale((CFCalendarRef)self, (CFLocaleRef)locale);
 }
 
@@ -605,6 +712,10 @@ US Locale Fiscal Quarters:
 
 - (id)initWithCalendarIdentifier:(NSString *)ident
 {
+    if (ident == nil)
+    {
+        return nil;
+    }
     return (id)CFCalendarCreateWithIdentifier(kCFAllocatorDefault, (CFStringRef)ident);
 }
 
@@ -640,10 +751,11 @@ US Locale Fiscal Quarters:
         [NSException raise:NSInvalidArgumentException format:@"NSCalendar requires a keyed coder"];
         return nil;
     }
-    NSString *identifier = [coder decodeObjectOfClass:objc_lookUpClass("NSString") forKey:@"NS.identifier"];
+    Class stringClass = objc_lookUpClass("NSString");
+    NSString *identifier = [coder decodeObjectOfClass:stringClass forKey:@"NS.identifier"];
     NSLocale *locale = [coder decodeObjectOfClass:[NSLocale class] forKey:@"NS.locale"];
     NSTimeZone *timeZone = [coder decodeObjectOfClass:[NSTimeZone class] forKey:@"NS.timezone"];
-    if (identifier == nil)
+    if (![identifier isKindOfClass:stringClass])
     {
         return nil;
     }
@@ -652,11 +764,11 @@ US Locale Fiscal Quarters:
     {
         return nil;
     }
-    if (locale != nil)
+    if ([locale isKindOfClass:[NSLocale class]])
     {
         CFCalendarSetLocale(calendar, (CFLocaleRef)locale);
     }
-    if (timeZone != nil)
+    if ([timeZone isKindOfClass:[NSTimeZone class]])
     {
         CFCalendarSetTimeZone(calendar, (CFTimeZoneRef)timeZone);
     }
@@ -675,13 +787,34 @@ US Locale Fiscal Quarters:
 - (id)copyWithZone:(NSZone *)zone
 {
     CFCalendarRef original = (CFCalendarRef)self;
-    CFCalendarRef copy = CFCalendarCreateWithIdentifier(kCFAllocatorDefault, CFCalendarGetIdentifier(original));
+    CFStringRef ident = CFCalendarGetIdentifier(original);
+    if (ident == NULL)
+    {
+        return nil;
+    }
+    CFCalendarRef copy = CFCalendarCreateWithIdentifier(kCFAllocatorDefault, ident);
+    if (copy == NULL)
+    {
+        return nil;
+    }
     CFLocaleRef locale = CFCalendarCopyLocale(original);
+    if (locale != NULL)
+    {
+        CFCalendarSetLocale(copy, locale);
+        CFRelease(locale);
+    }
     CFTimeZoneRef timeZone = CFCalendarCopyTimeZone(original);
-    CFCalendarSetLocale(copy, locale);
-    CFCalendarSetTimeZone(copy, timeZone);
-    CFRelease(locale);
-    CFRelease(timeZone);
+    if (timeZone != NULL)
+    {
+        CFCalendarSetTimeZone(copy, timeZone);
+        CFRelease(timeZone);
+    }
+    CFDateRef gregorianStart = CFCalendarCopyGregorianStartDate(original);
+    if (gregorianStart)
+    {
+        CFCalendarSetGregorianStartDate(copy, gregorianStart);
+        CFRelease(gregorianStart);
+    }
     // After the locale and time zone: changing either rebuilds the ICU calendar, which resets these two.
     CFCalendarSetFirstWeekday(copy, CFCalendarGetFirstWeekday(original));
     CFCalendarSetMinimumDaysInFirstWeek(copy, CFCalendarGetMinimumDaysInFirstWeek(original));
@@ -719,6 +852,14 @@ US Locale Fiscal Quarters:
 
 - (BOOL)isEqual:(id)other
 {
+    if (other == self)
+    {
+        return YES;
+    }
+    if (other == nil)
+    {
+        return NO;
+    }
     return CFEqual((CFTypeRef)self, (CFTypeRef)other);
 }
 
