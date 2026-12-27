@@ -37,6 +37,7 @@
 #include <CoreFoundation/CFArray.h>
 #include <CoreFoundation/CFString.h>
 #include <CoreFoundation/CFURL.h>
+#include <CoreFoundation/CFAttributedString.h>
 #include <CoreFoundation/CFLocale.h>
 #include <CoreFoundation/CFDate.h>
 #include <CoreFoundation/CFSet.h>
@@ -88,6 +89,14 @@ CF_EXPORT void CFPreferencesFlushCaches(void);
 
 // Keeps the process's preference changes in memory only, never saving them, while set.
 CF_EXPORT void _CFPrefsSetReadOnly(Boolean flag);
+
+// Preferences kept in <container>/Library/Preferences, where container is a path; NULL stands for the usual place.
+CF_EXPORT CFPropertyListRef _CFPreferencesCopyValueWithContainer(CFStringRef key, CFStringRef appName, CFStringRef user, CFStringRef host, CFStringRef container);
+CF_EXPORT void _CFPreferencesSetValueWithContainer(CFStringRef key, CFPropertyListRef value, CFStringRef appName, CFStringRef user, CFStringRef host, CFStringRef container);
+CF_EXPORT Boolean _CFPreferencesSynchronizeWithContainer(CFStringRef appName, CFStringRef user, CFStringRef host, CFStringRef container);
+CF_EXPORT CFPropertyListRef _CFPreferencesCopyAppValueWithContainer(CFStringRef key, CFStringRef appName, CFStringRef container);
+CF_EXPORT Boolean _CFPreferencesGetAppBooleanValueWithContainer(CFStringRef key, CFStringRef appName, CFStringRef container, Boolean *keyExistsAndHasValidFormat);
+CF_EXPORT void _CFPreferencesSetAppValueWithContainer(CFStringRef key, CFPropertyListRef value, CFStringRef appName, CFStringRef container);
 
 
 
@@ -242,6 +251,7 @@ CF_EXPORT const CFStringRef kCFHTTPURLStatusLine;
 /* System Version file access */
 CF_EXPORT CFStringRef CFCopySystemVersionString(void);			// Human-readable string containing both marketing and build version
 CF_EXPORT CFDictionaryRef _CFCopySystemVersionDictionary(void);
+CF_EXPORT CFDictionaryRef _CFCopySupplementalVersionDictionary(void);
 CF_EXPORT CFDictionaryRef _CFCopyServerVersionDictionary(void);
 CF_EXPORT CFDictionaryRef _CFCopySystemVersionPlatformDictionary(void);
 CF_EXPORT CFStringRef _CFCopySystemVersionDictionaryValue(CFStringRef key);
@@ -659,6 +669,12 @@ CF_EXPORT void _CFRunLoopSetWindowsMessageQueueHandler(CFRunLoopRef rl, CFString
 
 
 CF_EXPORT CFArrayRef CFDateFormatterCreateDateFormatsFromTemplates(CFAllocatorRef allocator, CFArrayRef tmplates, CFOptionFlags options, CFLocaleRef locale);
+
+CF_EXPORT CFStringRef _CFLocaleCopyNumberingSystemForLocaleIdentifier(CFStringRef localeIdentifier);
+
+// Declared here because the public CFAttributedString.h, where Apple has it, comes from swift-corelibs-foundation.
+// Returns whether a level is odd. A negative base direction takes that of the text; baseDirections may be NULL.
+CF_EXPORT bool CFAttributedStringGetBidiLevelsAndResolvedDirections(CFAttributedStringRef string, CFRange range, int8_t baseDirection, uint8_t *bidiLevels, uint8_t *baseDirections);
 
 #if (TARGET_OS_EMBEDDED || TARGET_OS_IPHONE)
 // Available for internal use on embedded
