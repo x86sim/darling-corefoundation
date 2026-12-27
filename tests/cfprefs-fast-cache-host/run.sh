@@ -30,6 +30,8 @@ awk '
   /^static void _CFPreferencesFastCacheInsertLocked\(/ { fn=1 }
   /^static CFStringRef  _CFPreferencesCachePrefixForUserHost\(/ { fn=1 }
   /^static CFStringRef  _CFPreferencesStandardDomainCacheKey\(/ { fn=1 }
+  /^static CFPreferencesDomainRef _CFPreferencesContainerDomain\(.*;$/ { print; next }
+  /^static CFPreferencesDomainRef _CFPreferencesContainerDomain\(.*\{$/ { fn=1 }
   /^CFPreferencesDomainRef _CFPreferencesStandardDomain\(/ { fn=1 }
   /^static void __CFPreferencesPerformSynchronize\(/ { fn=1 }
   /^CF_PRIVATE Boolean _CFSynchronizeDomainCache\(/ { fn=1 }
@@ -39,7 +41,6 @@ awk '
 
 awk '
   /^static void _CFDestroyApplicationPreferencesNoRemove\(/ { fn=1 }
-  /^static Boolean __CFAppNameIsCurrentApplication\(.*\{$/ { fn=1 }
   /^CF_PRIVATE _CFApplicationPreferences \*_CFStandardApplicationPreferences\(/ { fn=1 }
   /^void _CFDeallocateApplicationPreferences\(/ { fn=1 }
   fn { print; if (/^}$/) fn=0 }
