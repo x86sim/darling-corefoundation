@@ -149,6 +149,8 @@ static NSArray *__NSArraySortedFromRange(NSArray *array, NSRange range, NSUInteg
 @end
 
 @implementation NSArray
+// Declared in the header; the accessors are the methods of this class.
+@dynamic count;
 
 + (id)allocWithZone:(NSZone *)zone
 {
@@ -1228,6 +1230,12 @@ SINGLETON_RR()
     {
         return nil;
     }
+}
+
+// Not in the public headers, but macOS arrays answer it and apps send it to them.
+- (NSArray *)allObjects
+{
+    return [NSArray arrayWithArray:self];
 }
 
 // QUIRK: the enumerator of a mutable array visits the objects the array had when the enumerator was made, and raises
