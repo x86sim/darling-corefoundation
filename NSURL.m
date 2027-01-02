@@ -713,6 +713,81 @@ static Boolean CFURLSetHidden(CFURLRef url, Boolean hidden)
     return true;
 }
 
+// A failed change of an item is reported as the Cocoa file-writing error with the POSIX error underneath.
+static void cocoaWriteError(CFErrorRef *error, int posixCode) {
+    if (error == NULL)
+    {
+        return;
+    }
+
+    CFIndex code = 512; // NSFileWriteUnknownError
+    if (posixCode == ENOENT || posixCode == ENOTDIR)
+    {
+        code = 4; // NSFileNoSuchFileError
+    }
+    else if (posixCode == EACCES || posixCode == EPERM)
+    {
+        code = 513; // NSFileWriteNoPermissionError
+    }
+    else if (posixCode == EROFS)
+    {
+        code = 642; // NSFileWriteVolumeReadOnlyError
+    }
+
+    CFErrorRef underlying = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainPOSIX, posixCode, NULL);
+    const CFStringRef keys[1] = { kCFErrorUnderlyingErrorKey };
+    CFTypeRef values[1] = { underlying };
+    *error = CFErrorCreateWithUserInfoKeysAndValues(kCFAllocatorDefault, kCFErrorDomainCocoa, code, (const void *const *)keys, (const void *const *)values, 1);
+    CFRelease(underlying);
+}
+
+// Sets or clears the user or the system immutable flag of the item (of a symbolic link itself) and returns the
+// state to keep, retained, or NULL with the error. Like macOS (black-box observation on 10.14.4 and 26.7.3), the
+// system flag is left as it is, without an error, for anyone but root. Test: tests/URLIsImmutable.m
+static CFTypeRef CFURLSetImmutable(CFURLRef url, Boolean systemFlag, CFTypeRef value, CFErrorRef *error)
+{
+    Boolean immutable = false;
+    if (CFGetTypeID(value) == CFBooleanGetTypeID())
+    {
+        immutable = CFBooleanGetValue(value);
+    }
+    else
+    {
+        int number = 0;
+        CFNumberGetValue(value, kCFNumberIntType, &number);
+        immutable = number != 0;
+    }
+
+    UInt8 path[PATH_MAX] = { 0 };
+    struct stat info;
+    if (!CFURLGetFileSystemRepresentation(url, true, path, PATH_MAX))
+    {
+        cocoaWriteError(error, EINVAL);
+        return NULL;
+    }
+    if (lstat((const char *)path, &info) != 0)
+    {
+        cocoaWriteError(error, errno);
+        return NULL;
+    }
+
+    u_int flag = systemFlag ? SF_IMMUTABLE : UF_IMMUTABLE;
+    u_int flags = immutable ? (info.st_flags | flag) : (info.st_flags & ~flag);
+    if (flags != info.st_flags)
+    {
+        if (systemFlag && geteuid() != 0)
+        {
+            flags = info.st_flags;
+        }
+        else if (lchflags((const char *)path, flags) != 0)
+        {
+            cocoaWriteError(error, errno);
+            return NULL;
+        }
+    }
+    return CFRetain((flags & flag) != 0 ? kCFBooleanTrue : kCFBooleanFalse);
+}
+
 static pthread_mutex_t resInfoLock = PTHREAD_MUTEX_INITIALIZER;
 
 // The volume a file URL's path is on: its statfs, and the name and UUID getattrlist gives for the mount point (an
@@ -1087,7 +1162,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, struct
         // Key for determining whether the resource's system immutable bit is set, returned as a CFBoolean object.
         if (CFURLStatItem(url, item, &info))
         {
-            value = (info.st_mode & S_IWOTH) != S_IWOTH ? kCFBooleanTrue : kCFBooleanFalse;
+            value = (info.st_flags & SF_IMMUTABLE) != 0 ? kCFBooleanTrue : kCFBooleanFalse;
         }
         else
         {
@@ -1099,7 +1174,7 @@ static CFTypeRef CFURLCreatePropertyForKey(CFURLRef url, CFStringRef key, struct
         // Key for determining whether the resource's user immutable bit is set, returned as a CFBoolean object.
         if (CFURLStatItem(url, item, &info))
         {
-            value = (info.st_mode & S_IWUSR) != S_IWUSR ? kCFBooleanTrue : kCFBooleanFalse;
+            value = (info.st_flags & UF_IMMUTABLE) != 0 ? kCFBooleanTrue : kCFBooleanFalse;
         }
         else
         {
@@ -1536,6 +1611,19 @@ static inline void CFURLResourceInfoRelease(CFMutableDictionaryRef info)
     pthread_mutex_unlock(&resInfoLock);
 }
 
+// The recorded value of key, retained under the lock: a writer may release the cache's reference at any time.
+static CFTypeRef CFURLCopyRecordedValue(CFMutableDictionaryRef info, CFStringRef key)
+{
+    pthread_mutex_lock(&resInfoLock);
+    CFTypeRef value = (CFTypeRef)CFDictionaryGetValue(info, key);
+    if (value != NULL)
+    {
+        CFRetain(value);
+    }
+    pthread_mutex_unlock(&resInfoLock);
+    return value;
+}
+
 // Temporary resource values belong to the URL object and are consulted only for keys that the
 // system does not provide, so they never shadow a computed value. They live in a nested
 // dictionary of the resource cache so that clearing the cache clears them too.
@@ -1640,7 +1728,9 @@ Boolean CFURLCopyResourcePropertyForKey(CFURLRef url, CFStringRef key, void *pro
     {
         return false;
     }
-    CFTypeRef value = (CFTypeRef)CFDictionaryGetValue(resourceInfo, key);
+    CFTypeRef value = CFURLCopyRecordedValue(resourceInfo, key);
+    // A hit is not written back: another thread may have cleared or replaced it since.
+    Boolean cached = value != NULL;
     Boolean fromTemporary = false;
     Boolean failed = false;
 
@@ -1667,17 +1757,13 @@ Boolean CFURLCopyResourcePropertyForKey(CFURLRef url, CFStringRef key, void *pro
             }
         }
     }
-    else
-    {
-        value = CFRetain(value);
-    }
 
     if (propertyValueTypeRefPtr != NULL)
     {
         *(CFTypeRef *)propertyValueTypeRefPtr = value;
     }
 
-    if (fromTemporary)
+    if (cached || fromTemporary)
     {
         CFURLResourceInfoRelease(resourceInfo);
     }
@@ -1736,7 +1822,8 @@ CFDictionaryRef CFURLCopyResourcePropertiesForKeys(CFURLRef url, CFArrayRef keys
     for (CFIndex idx = 0; idx < count; idx++)
     {
         CFStringRef key = CFArrayGetValueAtIndex(keys, idx);
-        CFTypeRef value = (CFTypeRef)CFDictionaryGetValue(resourceInfo, key);
+        CFTypeRef value = CFURLCopyRecordedValue(resourceInfo, key);
+        Boolean cached = value != NULL;
         Boolean fromTemporary = false;
 
         if (value == NULL)
@@ -1763,12 +1850,8 @@ CFDictionaryRef CFURLCopyResourcePropertiesForKeys(CFURLRef url, CFArrayRef keys
                 break;
             }
         }
-        else
-        {
-            value = CFRetain(value);
-        }
 
-        if (!fromTemporary)
+        if (!cached && !fromTemporary)
         {
             CFURLResourceInfoUpdate(resourceInfo, key, value);
         }
@@ -1998,13 +2081,10 @@ static CFTypeRef CFURLSetPropertyForKey(CFURLRef url, CFStringRef key, CFTypeRef
     {
         acceptedValue = CFRetain(value);
     }
-    else if (CFEqual(key, kCFURLIsSystemImmutableKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
+    else if ((CFEqual(key, kCFURLIsSystemImmutableKey) || CFEqual(key, kCFURLIsUserImmutableKey))
+        && (CFGetTypeID(value) == CFBooleanGetTypeID() || CFGetTypeID(value) == CFNumberGetTypeID()))
     {
-        acceptedValue = CFRetain(value);
-    }
-    else if (CFEqual(key, kCFURLIsUserImmutableKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
-    {
-        acceptedValue = CFRetain(value);
+        acceptedValue = CFURLSetImmutable(url, CFEqual(key, kCFURLIsSystemImmutableKey), value, error);
     }
     else if (CFEqual(key, kCFURLIsHiddenKey) && CFGetTypeID(value) == CFBooleanGetTypeID())
     {
